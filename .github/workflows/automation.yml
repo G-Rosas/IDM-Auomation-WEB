@@ -1,18 +1,8 @@
 name: Playwright Automation
 
 on:
-  push:
-    branches:
-      - main
-
-  pull_request:
-    branches:
-      - main
-
   workflow_dispatch:
-
     inputs:
-
       jiraIssue:
         description: "Jira Issue"
         required: true
@@ -45,8 +35,6 @@ on:
 jobs:
   test:
     name: Test - ${{ matrix.browser }}
-
-    #runs-on: ubuntu-latest
     runs-on: ubuntu-24.04
 
     strategy:
@@ -56,6 +44,15 @@ jobs:
           - chromium
           - firefox
           - webkit
+
+    # Valores por defecto si algún input llega vacío
+    env:
+      TEST_ENV: ${{ github.event.inputs.environment || 'dev' }}
+      TEST_TAG: ${{ github.event.inputs.tag || '@smoke-test' }}
+      ISSUE_KEY: ${{ github.event.inputs.jiraIssue }}
+      JIRA_URL: ${{ secrets.JIRA_URL }}
+      JIRA_EMAIL: ${{ secrets.JIRA_EMAIL }}
+      JIRA_TOKEN: ${{ secrets.JIRA_TOKEN }}
 
     steps:
 
@@ -76,29 +73,36 @@ jobs:
           restore-keys: |
             maven-
 
+      # La caché debe restaurarse ANTES de instalar los navegadores
+      - name: Cache Playwright Browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ matrix.browser }}-${{ hashFiles('**/pom.xml') }}
+
       - name: Install dependencies
         run: mvn clean compile
 
       - name: Install Playwright Browsers and Dependencies
         run: |
           mvn exec:java \
-          -Dexec.mainClass=com.microsoft.playwright.CLI \
-          -Dexec.args="install --with-deps"
-
-      - name: Cache Playwright Browsers
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}
+            -Dexec.mainClass=com.microsoft.playwright.CLI \
+            -Dexec.args="install --with-deps ${{ matrix.browser }}"
 
       - name: Show Configuration
         run: |
-          echo "Environment: ${{ github.event.inputs.environment }}"
+          echo "Environment: $TEST_ENV"
           echo "Browser: ${{ matrix.browser }}"
-          echo "Tag: ${{ github.event.inputs.tag }}"  
+          echo "Tag: $TEST_TAG"
 
+      # xvfb-run crea una pantalla virtual para los navegadores con ventana
       - name: Execute Tests
-        run: mvn clean test -Dcucumber.filter.tags="${{ github.event.inputs.tag }}" -Denv=${{ github.event.inputs.environment }} -Dbrowser=${{ matrix.browser }}
+        id: tests
+        run: |
+          xvfb-run --auto-servernum mvn clean test \
+            -Dcucumber.filter.tags="$TEST_TAG" \
+            -Denv="$TEST_ENV" \
+            -Dbrowser=${{ matrix.browser }}
 
       - name: Upload Reports
         if: always()
@@ -110,29 +114,6 @@ jobs:
             target/cucumber.json
             target/surefire-reports/
 
-      - name: Test Summary
-        if: always()
-        run: |
-          echo "## Execution Summary" >> $GITHUB_STEP_SUMMARY
-          echo "- Environment: ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
-          echo "- Browser: ${{ matrix.browser }}" >> $GITHUB_STEP_SUMMARY
-          echo "- Tag: ${{ github.event.inputs.tag }}" >> $GITHUB_STEP_SUMMARY
-
-      - name: Verify Allure Results
-        if: always()
-        run: |
-          echo "Searching for Allure results..."
-          find . -type d | grep allure || true    
-
-      - name: Verify Jira Issue
-        run: |
-          ISSUE_KEY=$(echo "${{ github.event.inputs.tag }}" | sed 's/@//')
-      
-          curl \
-            --user "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_TOKEN }}" \
-            --header "Accept: application/json" \
-            "${{ secrets.JIRA_URL }}/rest/api/3/issue/$ISSUE_KEY"    
-
       - name: Upload Allure Results
         if: always()
         uses: actions/upload-artifact@v4
@@ -140,60 +121,33 @@ jobs:
           name: allure-results-${{ matrix.browser }}
           path: target/allure-results/
 
-      - name: Update Jira
-        if: success()
+      - name: Test Summary
+        if: always()
         run: |
-          ISSUE_KEY=$(echo "${{ github.event.inputs.tag }}" | sed 's/@//')
-          echo "Issue Key: $ISSUE_KEY"
+          echo "## Execution Summary" >> $GITHUB_STEP_SUMMARY
+          echo "- Environment: $TEST_ENV" >> $GITHUB_STEP_SUMMARY
+          echo "- Browser: ${{ matrix.browser }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Tag: $TEST_TAG" >> $GITHUB_STEP_SUMMARY
 
-          curl --request POST \
-            --url "${{ secrets.JIRA_URL }}/rest/api/3/issue/$ISSUE_KEY/comment" \
-            --user "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_TOKEN }}" \
+      # Jira solo se actualiza en ejecuciones manuales, donde indicas el issue
+      - name: Update Jira
+        if: always() && github.event_name == 'workflow_dispatch' && steps.tests.outcome == 'success'
+        continue-on-error: true
+        run: |
+          curl --fail-with-body --request POST \
+            --url "$JIRA_URL/rest/api/3/issue/$ISSUE_KEY/comment" \
+            --user "$JIRA_EMAIL:$JIRA_TOKEN" \
             --header "Accept: application/json" \
             --header "Content-Type: application/json" \
-            --data '{
-              "body": {
-                "type": "doc",
-                "version": 1,
-                "content": [
-                  {
-                    "type": "paragraph",
-                    "content": [
-                      {
-                        "type": "text",
-                        "text": "Automation execution PASSED. Tag: ${{ github.event.inputs.tag }} | Environment: ${{ github.event.inputs.environment }} | Browser: ${{ matrix.browser }}"
-                      }
-                    ]
-                  }
-                ]
-              }
-            }'
+            --data "{\"body\":{\"type\":\"doc\",\"version\":1,\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Automation execution PASSED. Tag: $TEST_TAG | Environment: $TEST_ENV | Browser: ${{ matrix.browser }}\"}]}]}}"
 
       - name: Update Jira Failed
-        if: failure()
+        if: failure() && github.event_name == 'workflow_dispatch' && steps.tests.outcome != 'success'
+        continue-on-error: true
         run: |
-          ISSUE_KEY=$(echo "${{ github.event.inputs.tag }}" | sed 's/@//')
-          echo "Issue Key: $ISSUE_KEY"
-
-          curl --request POST \
-            --url "${{ secrets.JIRA_URL }}/rest/api/3/issue/$ISSUE_KEY/comment" \
-            --user "${{ secrets.JIRA_EMAIL }}:${{ secrets.JIRA_TOKEN }}" \
+          curl --fail-with-body --request POST \
+            --url "$JIRA_URL/rest/api/3/issue/$ISSUE_KEY/comment" \
+            --user "$JIRA_EMAIL:$JIRA_TOKEN" \
             --header "Accept: application/json" \
             --header "Content-Type: application/json" \
-            --data '{
-              "body": {
-                "type": "doc",
-                "version": 1,
-                "content": [
-                  {
-                    "type": "paragraph",
-                    "content": [
-                      {
-                        "type": "text",
-                        "text": "Automation execution FAILED. Review GitHub Actions logs."
-                      }
-                    ]
-                  }
-                ]
-              }
-            }'
+            --data "{\"body\":{\"type\":\"doc\",\"version\":1,\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Automation execution FAILED. Tag: $TEST_TAG | Environment: $TEST_ENV | Browser: ${{ matrix.browser }}. Review GitHub Actions logs.\"}]}]}}"
